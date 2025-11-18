@@ -14,8 +14,10 @@ import com.thoughtcoding.tools.exec.CommandExecutorTool;
 import com.thoughtcoding.tools.file.FileManagerTool;
 import com.thoughtcoding.tools.search.GrepSearchTool;
 import com.thoughtcoding.ui.ThoughtCodingUI;
+import com.thoughtcoding.util.JsonUtils;
 
-import java.util.HashMap;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -247,6 +249,81 @@ public class ThoughtCodingContext {
     }
     public int getMCPToolCount() {
         return mcpService != null ? mcpService.getMCPTools().size() : 0;
+    }
+
+    /**
+     * 🔧 直接运行 MCP 工具（交互式命令使用）
+     */
+    public String runMCPTool(String serverName, String toolName, String argsJson) {
+        if (mcpService == null) {
+            throw new IllegalStateException("MCP 服务未初始化");
+        }
+        if (serverName == null || serverName.isBlank()) {
+            throw new IllegalArgumentException("serverName 不能为空");
+        }
+        if (toolName == null || toolName.isBlank()) {
+            throw new IllegalArgumentException("toolName 不能为空");
+        }
+
+        try {
+            Map<String, Object> arguments = parseToolArguments(argsJson);
+            Object result = mcpService.callTool(serverName, toolName, arguments);
+            return formatToolOutput(result);
+        } catch (Exception e) {
+            throw new RuntimeException("调用 MCP 工具失败: " + e.getMessage(), e);
+        }
+    }
+
+    private Map<String, Object> parseToolArguments(String argsJson) {
+        if (argsJson == null || argsJson.isBlank()) {
+            return Collections.emptyMap();
+        }
+
+        String trimmed = argsJson.trim();
+        try {
+            Object parsed = JsonUtils.getMapper().readValue(trimmed, Object.class);
+            if (parsed instanceof Map<?, ?> map) {
+                Map<String, Object> result = new LinkedHashMap<>();
+                map.forEach((key, value) -> result.put(String.valueOf(key), value));
+                return result;
+            }
+            Map<String, Object> wrapped = new LinkedHashMap<>();
+            wrapped.put("input", parsed);
+            return wrapped;
+        } catch (Exception ignore) {
+            // 回退到简单解析
+        }
+
+        if (trimmed.contains("=")) {
+            Map<String, Object> kvArgs = new LinkedHashMap<>();
+            for (String pair : trimmed.split("\\s+")) {
+                if (pair.isBlank()) {
+                    continue;
+                }
+                String[] kv = pair.split("=", 2);
+                String key = kv[0].trim();
+                if (key.isEmpty()) {
+                    continue;
+                }
+                String value = kv.length > 1 ? kv[1].trim() : "";
+                kvArgs.put(key, value);
+            }
+            if (!kvArgs.isEmpty()) {
+                return kvArgs;
+            }
+        }
+
+        return Map.of("input", trimmed);
+    }
+
+    private String formatToolOutput(Object result) {
+        if (result == null) {
+            return "执行成功（无返回值）";
+        }
+        if (result instanceof String str) {
+            return str;
+        }
+        return JsonUtils.toJson(result);
     }
 
     // Builder模式

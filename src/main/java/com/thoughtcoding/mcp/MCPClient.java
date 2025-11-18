@@ -1,82 +1,72 @@
 package com.thoughtcoding.mcp;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.thoughtcoding.config.AppConfig;
 import com.thoughtcoding.mcp.model.*;
-import lombok.extern.slf4j.Slf4j;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.*;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.*;
 
-/**
- * MCP客户端，管理与单个MCP服务器的连接和通信
- */
 public class MCPClient {
-    private static final Logger log = LoggerFactory.getLogger(MCPClient.class); // 应该是 MCPClient.class
+    private static final Logger log = LoggerFactory.getLogger(MCPClient.class);
     private final ObjectMapper objectMapper = new ObjectMapper();
     private Process process;
-    private BufferedReader reader;
-    private BufferedWriter writer;
+    private BufferedReader stdoutReader;  // ✅ 只读 stdout (JSON)
+    private BufferedWriter stdinWriter;   // ✅ 只写 stdin
+    private ExecutorService executor;
     private final Map<String, MCPTool> availableTools = new ConcurrentHashMap<>();
     private boolean initialized = false;
     private final String serverName;
+    private int requestId = 0;
 
     public MCPClient(String serverName) {
         this.serverName = serverName;
+        this.executor = Executors.newCachedThreadPool();
     }
 
     public boolean connect(String fullCommand, List<String> args) {
         try {
-            // 分割完整命令为命令和参数，并去除引号
-            String[] parts = fullCommand.split("\\s+");
-            String command = parts[0].replace("\"", "");  // 去除引号
-
-            List<String> commandList = new ArrayList<>();
-            commandList.add(command);
-
-            // 添加命令的其他部分作为参数，并去除引号
-            for (int i = 1; i < parts.length; i++) {
-                String arg = parts[i].replace("\"", "");  // 去除引号
-                commandList.add(arg);
-            }
-
-            // 添加额外的参数
-            if (args != null && !args.isEmpty()) {
-                for (String arg : args) {
-                    commandList.add(arg.replace("\"", ""));  // 去除引号
-                }
-            }
-
+            // 构建命令列表
+            List<String> commandList = buildCommandList(fullCommand, args);
+            
             log.info("完整命令: {}", String.join(" ", commandList));
             log.info("工作目录: {}", System.getProperty("user.dir"));
 
+            // 创建进程
             ProcessBuilder pb = new ProcessBuilder(commandList);
             pb.directory(new File(System.getProperty("user.dir")));
-            pb.redirectErrorStream(true);
+            pb.redirectErrorStream(false);  // ✅ 关键修复：分开处理 stderr 和 stdout
 
             process = pb.start();
-            startOutputMonitoring();
 
-            reader = new BufferedReader(new InputStreamReader(process.getInputStream()));
-            writer = new BufferedWriter(new OutputStreamWriter(process.getOutputStream()));
+            // ✅ 启动 stderr 监控（在独立线程，不干扰 stdout）
+            startStderrMonitor();
+
+            // ✅ 创建 stdin/stdout 流
+            stdoutReader = new BufferedReader(
+                new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8)
+            );
+            stdinWriter = new BufferedWriter(
+                new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8)
+            );
 
             // 等待进程启动
-            Thread.sleep(3000);
+            Thread.sleep(1000);
 
             if (!process.isAlive()) {
-                int exitCode = process.exitValue();
-                log.error("MCP服务器进程退出，退出码: {}", exitCode);
+                log.error("MCP服务器进程退出，退出码: {}", process.exitValue());
                 return false;
             }
 
+            // 初始化协议
             if (initializeProtocol()) {
                 listTools();
                 initialized = true;
-                log.info("✅ MCP客户端初始化成功: {} ({} 个工具)", serverName, availableTools.size());
+                log.info("✅ MCP客户端初始化成功: {} ({} 个工具)", 
+                    serverName, availableTools.size());
                 return true;
             }
 
@@ -86,116 +76,140 @@ public class MCPClient {
         return false;
     }
 
-    private void startOutputMonitoring() {
-        Thread monitorThread = new Thread(() -> {
-            try (BufferedReader outputReader = new BufferedReader(
-                    new InputStreamReader(process.getInputStream()))) {
+    /**
+     * ✅ 构建命令列表
+     */
+    private List<String> buildCommandList(String fullCommand, List<String> args) {
+        String[] parts = fullCommand.split("\\s+");
+        List<String> commandList = new ArrayList<>();
+        
+        for (String part : parts) {
+            commandList.add(part.replace("\"", ""));
+        }
+        
+        if (args != null) {
+            for (String arg : args) {
+                commandList.add(arg.replace("\"", ""));
+            }
+        }
+        
+        return commandList;
+    }
+
+    /**
+     * ✅ 异步监控 stderr（日志输出）
+     */
+    private void startStderrMonitor() {
+        executor.submit(() -> {
+            try (BufferedReader stderr = new BufferedReader(
+                    new InputStreamReader(process.getErrorStream(), StandardCharsets.UTF_8))) {
+                
                 String line;
-                while ((line = outputReader.readLine()) != null) {
-                    // 🔥 过滤掉 npm 相关的所有日志
-                    if (line.contains("npm ERR!") || line.contains("npm WARN") ||
-                            line.contains("node_cache") || line.contains("_cacache")) {
-                        // 完全忽略 npm 错误、警告和缓存相关日志
+                while ((line = stderr.readLine()) != null) {
+                    // 过滤无用的 npm 日志
+                    if (shouldFilterLog(line)) {
                         continue;
                     }
-
-                    // 🔥 过滤其他系统错误日志
-                    if (line.contains("EPERM") || line.contains("operation not permitted") ||
-                            line.contains("The operation was rejected by your operating system")) {
-                        continue;
-                    }
-
-                    // 只记录真正的 MCP 服务器消息
+                    
+                    // 记录有用的日志
                     if (line.contains("Secure MCP") || line.contains("running on stdio")) {
                         log.info("✅ MCP服务器已启动: {}", serverName);
-                    } else if (line.contains("error") || line.contains("Error") || line.contains("ERROR")) {
-                        log.error("MCP服务器错误: {}", line);
-                    } else if (line.contains("warning") || line.contains("Warning")) {
-                        log.warn("MCP服务器警告: {}", line);
+                    } else if (line.contains("error") || line.contains("Error")) {
+                        log.error("[MCP stderr] {}", line);
                     } else if (!line.trim().isEmpty()) {
-                        // 只记录非空的、非 npm 的输出
-                        log.info("MCP服务器: {}", line);
-                    }
-
-                    // 检查服务器就绪消息
-                    if (line.contains("running") || line.contains("ready") || line.contains("started")) {
-                        log.info("✅ MCP服务器已就绪: {}", serverName);
+                        log.info("[MCP stderr] {}", line);
                     }
                 }
-            } catch (Exception e) {
+            } catch (IOException e) {
                 if (process.isAlive()) {
-                    log.debug("输出监控结束: {}", e.getMessage());
+                    log.debug("stderr 监控结束: {}", e.getMessage());
                 }
             }
         });
-        monitorThread.setDaemon(true);
-        monitorThread.setName("MCP-Monitor-" + serverName);
-        monitorThread.start();
     }
 
+    /**
+     * 过滤无用日志
+     */
+    private boolean shouldFilterLog(String line) {
+        return line.contains("npm ERR!") || 
+               line.contains("npm WARN") ||
+               line.contains("node_cache") || 
+               line.contains("_cacache") ||
+               line.contains("EPERM");
+    }
+
+    /**
+     * ✅ 初始化 MCP 协议
+     */
     private boolean initializeProtocol() throws IOException {
         try {
-            // 新的初始化请求格式
-            MCPRequest request = new MCPRequest(
-                    "initialize",
-                    Map.of(
-                            "jsonrpc", "2.0",
-                            "id", 1,
-                            "method", "initialize",
-                            "params", Map.of(
-                                    "protocolVersion", "2024-11-05",
-                                    "capabilities", Map.of(
-                                            "roots", Map.of("listChanged", true),
-                                            "tools", Map.of("listChanged", true)
-                                    ),
-                                    "clientInfo", Map.of(
-                                            "name", "ThoughtCoding",
-                                            "version", "1.0.0"
-                                    )
-                            )
-                    )
-            );
+            // ✅ 正确的 JSON-RPC 请求格式
+            Map<String, Object> request = new LinkedHashMap<>();
+            request.put("jsonrpc", "2.0");
+            request.put("id", ++requestId);
+            request.put("method", "initialize");
+            request.put("params", Map.of(
+                "protocolVersion", "2024-11-05",
+                "capabilities", Map.of(),
+                "clientInfo", Map.of(
+                    "name", "ThoughtCoding",
+                    "version", "1.0.0"
+                )
+            ));
 
             log.info("发送初始化请求...");
             sendRequest(request);
 
-            // 读取并记录所有输出，用于调试
             log.info("等待MCP服务器响应...");
-            MCPResponse response = readResponse(15000);
+            MCPResponse response = readResponse(10000);
 
-            if (response != null) {
-                log.info("收到初始化响应: {}", response);
-                if (response.getError() == null) {
-                    log.info("MCP协议初始化成功");
-                    return true;
-                } else {
-                    log.error("MCP协议初始化错误: {}", response.getError().getMessage());
-                }
+            if (response != null && response.getError() == null) {
+                log.info("✅ MCP协议初始化成功");
+                
+                // ✅ 发送 initialized 通知
+                Map<String, Object> notification = Map.of(
+                    "jsonrpc", "2.0",
+                    "method", "notifications/initialized"
+                );
+                sendRequest(notification);
+                
+                return true;
+            } else if (response != null && response.getError() != null) {
+                log.error("MCP初始化错误: {}", response.getError().getMessage());
             }
 
-            return false;
-
         } catch (Exception e) {
-            log.error("协议初始化异常: {}", e.getMessage());
-            return false;
+            log.error("协议初始化异常", e);
         }
+        return false;
     }
 
+    /**
+     * ✅ 列出可用工具
+     */
     private void listTools() throws IOException {
-        MCPRequest request = new MCPRequest("tools/list", Map.of());
-        sendRequest(request);
+        Map<String, Object> request = Map.of(
+            "jsonrpc", "2.0",
+            "id", ++requestId,
+            "method", "tools/list",
+            "params", Map.of()
+        );
 
-        MCPResponse response = readResponse(3000);
+        sendRequest(request);
+        MCPResponse response = readResponse(5000);
+
         if (response != null && response.getResult() != null) {
             Map<String, Object> result = (Map<String, Object>) response.getResult();
-            List<Map<String, Object>> toolsList = (List<Map<String, Object>>) result.get("tools");
+            List<Map<String, Object>> toolsList = 
+                (List<Map<String, Object>>) result.get("tools");
 
             if (toolsList != null) {
                 for (Map<String, Object> toolData : toolsList) {
                     try {
                         MCPTool tool = objectMapper.convertValue(toolData, MCPTool.class);
                         availableTools.put(tool.getName(), tool);
-                        log.debug("发现工具: {} - {}", tool.getName(), tool.getDescription());
+                        log.info("📦 发现工具: {} - {}", tool.getName(), tool.getDescription());
                     } catch (Exception e) {
                         log.warn("解析工具失败: {}", toolData, e);
                     }
@@ -204,14 +218,22 @@ public class MCPClient {
         }
     }
 
+    /**
+     * 调用工具
+     */
     public Object callTool(String toolName, Map<String, Object> arguments) throws IOException {
         if (!initialized) {
             throw new IllegalStateException("MCP客户端未初始化");
         }
 
-        MCPRequest request = new MCPRequest(
-                "tools/call",
-                Map.of("name", toolName, "arguments", arguments)
+        Map<String, Object> request = Map.of(
+            "jsonrpc", "2.0",
+            "id", ++requestId,
+            "method", "tools/call",
+            "params", Map.of(
+                "name", toolName,
+                "arguments", arguments != null ? arguments : Map.of()
+            )
         );
 
         sendRequest(request);
@@ -222,53 +244,56 @@ public class MCPClient {
                 throw new IOException("工具调用失败: " + response.getError().getMessage());
             }
             if (response.getResult() != null) {
-                Map<String, Object> result = (Map<String, Object>) response.getResult();
-                return result.get("content");
+                return response.getResult();
             }
         }
 
         throw new IOException("工具调用无响应");
     }
 
-    private void sendRequest(MCPRequest request) throws IOException {
+    /**
+     * ✅ 发送请求（修复后）
+     */
+    private void sendRequest(Map<String, Object> request) throws IOException {
         String json = objectMapper.writeValueAsString(request);
-        writer.write(json);
-        writer.newLine();
-        writer.flush();
-        log.debug("发送MCP请求[{}]: {}", serverName, json);
+        log.debug("📤 发送: {}", json);
+        
+        stdinWriter.write(json);
+        stdinWriter.write("\n");  // ✅ 必须有换行符
+        stdinWriter.flush();       // ✅ 必须立即刷新
     }
 
+    /**
+     * ✅ 读取响应（修复后）
+     */
     private MCPResponse readResponse(long timeoutMs) throws IOException {
         long startTime = System.currentTimeMillis();
+        
         while (System.currentTimeMillis() - startTime < timeoutMs) {
             try {
-                // 直接读取，不检查 ready()
-                String line = reader.readLine();
-                if (line != null) {
-                    line = line.trim();
-                    if (!line.isEmpty()) {
-                        log.info("📨 收到MCP服务器原始输出: {}", line);
-
-                        // 尝试解析为 JSON
+                // ✅ 只从 stdout 读取 JSON 响应
+                if (stdoutReader.ready()) {
+                    String line = stdoutReader.readLine();
+                    
+                    if (line != null && !line.trim().isEmpty()) {
+                        log.debug("📥 收到: {}", line);
+                        
                         try {
                             MCPResponse response = objectMapper.readValue(line, MCPResponse.class);
-                            log.info("✅ 成功解析MCP响应: {}", response);
+                            log.info("✅ 解析响应成功");
                             return response;
                         } catch (Exception e) {
-                            log.warn("⚠️ 响应不是有效JSON，但服务器有输出: {}", line);
-                            // 继续等待有效JSON响应
+                            log.warn("⚠️ 解析响应失败: {}", line);
                         }
                     }
                 }
 
                 // 检查进程状态
-                if (process != null && !process.isAlive()) {
-                    int exitCode = process.exitValue();
-                    log.error("❌ MCP进程已退出，退出码: {}", exitCode);
-                    throw new IOException("MCP进程异常退出");
+                if (!process.isAlive()) {
+                    throw new IOException("MCP进程已退出，退出码: " + process.exitValue());
                 }
 
-                Thread.sleep(100);
+                Thread.sleep(50);
 
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -276,40 +301,30 @@ public class MCPClient {
             }
         }
 
-        // 超时前尝试读取最后一行
-        try {
-            if (reader.ready()) {
-                String line = reader.readLine();
-                if (line != null && !line.trim().isEmpty()) {
-                    log.info("最后收到的数据: {}", line);
-                }
-            }
-        } catch (Exception e) {
-            // 忽略
-        }
-
-        throw new IOException("读取响应超时");
+        throw new IOException("读取响应超时 (" + timeoutMs + "ms)");
     }
 
     public void disconnect() {
         try {
-            if (writer != null) {
-                MCPRequest request = new MCPRequest("shutdown", null);
-                sendRequest(request);
-                writer.close();
-            }
-            if (reader != null) {
-                reader.close();
-            }
+            if (stdinWriter != null) stdinWriter.close();
+            if (stdoutReader != null) stdoutReader.close();
+            
             if (process != null) {
                 process.destroy();
+                process.waitFor(5, TimeUnit.SECONDS);
                 if (process.isAlive()) {
                     process.destroyForcibly();
                 }
             }
+            
+            if (executor != null) {
+                executor.shutdownNow();
+            }
+            
             initialized = false;
             availableTools.clear();
-            log.info("MCP客户端已断开: {}", serverName);
+            log.info("✅ MCP客户端已断开: {}", serverName);
+            
         } catch (Exception e) {
             log.error("断开MCP连接时出错: {}", serverName, e);
         }

@@ -351,6 +351,9 @@ public class ThoughtCodingCommand implements Callable<Integer> {
             case "predefined":
                 showPredefinedMCPTools();
                 break;
+            case "run":
+                handleMcpRunCommand(argument);
+                break;
             default:
                 ui.displayError("Unknown MCP command: " + cmd);
                 ui.displayInfo("Available MCP commands:");
@@ -359,6 +362,7 @@ public class ThoughtCodingCommand implements Callable<Integer> {
                 ui.displayInfo("  /mcp tools <tool1,tool2>     - Use predefined tools");
                 ui.displayInfo("  /mcp disconnect <name>       - Disconnect MCP server");
                 ui.displayInfo("  /mcp predefined              - Show predefined tools");
+                ui.displayInfo("  /mcp run <server> <tool> [JSON] - Run MCP tool directly");
                 break;
         }
     }
@@ -524,6 +528,7 @@ public class ThoughtCodingCommand implements Callable<Integer> {
                                                                   /mcp tools <t1,t2>    使用预定义工具
                                                                   /mcp disconnect <n>   断开MCP服务器
                                                                   /mcp predefined       显示预定义工具
+                                                                  /mcp run <s> <t> [JSON]  直接执行工具
                                                                \s
                                                                 ⚡ 快捷命令：
                                                                   -c, --continue       继续上次会话
@@ -537,6 +542,85 @@ public class ThoughtCodingCommand implements Callable<Integer> {
                                                                   exit / quit         退出程序
                 """);
     }
+
+    private void handleMcpRunCommand(String argument) {
+        ThoughtCodingUI ui = context.getUi();
+        McpRunArgs parsed = parseMcpRunArguments(argument);
+        if (parsed == null) {
+            ui.displayError("Usage: /mcp run <server-name> <tool-name> [JSON-ARGS]");
+            ui.displayInfo("Example: /mcp run predefined-github repositories.search {\"query\":\"lang:java\"}");
+            return;
+        }
+
+        try {
+            String result = context.runMCPTool(parsed.server(), parsed.tool(), parsed.params());
+            ui.displaySuccess("MCP 工具执行成功");
+            if (result != null && !result.isBlank()) {
+                ui.displayInfo(result);
+            }
+        } catch (Exception e) {
+            ui.displayError("MCP 工具执行失败: " + e.getMessage());
+        }
+    }
+
+    private McpRunArgs parseMcpRunArguments(String argument) {
+        if (argument == null) {
+            return null;
+        }
+        String trimmed = argument.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+
+        int firstEnd = findNextWhitespace(trimmed, 0);
+        if (firstEnd == -1) {
+            return null;
+        }
+        String server = trimmed.substring(0, firstEnd).trim();
+
+        int secondStart = skipWhitespace(trimmed, firstEnd);
+        if (secondStart >= trimmed.length()) {
+            return null;
+        }
+
+        int secondEnd = findNextWhitespace(trimmed, secondStart);
+        String tool;
+        String params = "";
+        if (secondEnd == -1) {
+            tool = trimmed.substring(secondStart).trim();
+        } else {
+            tool = trimmed.substring(secondStart, secondEnd).trim();
+            int paramStart = skipWhitespace(trimmed, secondEnd);
+            if (paramStart < trimmed.length()) {
+                params = trimmed.substring(paramStart);
+            }
+        }
+
+        if (server.isEmpty() || tool.isEmpty()) {
+            return null;
+        }
+
+        return new McpRunArgs(server, tool, params);
+    }
+
+    private int findNextWhitespace(String text, int startIndex) {
+        for (int i = startIndex; i < text.length(); i++) {
+            if (Character.isWhitespace(text.charAt(i))) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private int skipWhitespace(String text, int startIndex) {
+        int i = startIndex;
+        while (i < text.length() && Character.isWhitespace(text.charAt(i))) {
+            i++;
+        }
+        return i;
+    }
+
+    private record McpRunArgs(String server, String tool, String params) {}
 
     // ... 其他方法保持不变（handleInternalCommand, handleSinglePrompt, handleNewSession, handleSaveSession, handleListSessions, displaySessionList, handleClearScreen, saveCurrentSession）
     // 这些方法不需要修改，保持原有逻辑

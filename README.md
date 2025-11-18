@@ -771,3 +771,4 @@ SessionData session = new SessionData("session-id", "标题", "model");
 
 **ThoughtCoding** **CLI** - 让 AI 编程助手更智能、更易用！ 🚀
 
+这是我新增的
